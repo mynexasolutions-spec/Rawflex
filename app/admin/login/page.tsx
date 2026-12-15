@@ -3,6 +3,8 @@
 import { useTransition, useState, useActionState } from 'react'
 import { adminLogin, type AuthResult } from '@/actions/auth'
 import { Eye, EyeOff, Shield } from 'lucide-react'
+import ForgotPasswordPanel from './_components/ForgotPasswordPanel'
+import TwoFactorPanel from './_components/TwoFactorPanel'
 
 export default function AdminLoginPage() {
   const [state, formAction] = useActionState<AuthResult, FormData>(
@@ -11,6 +13,12 @@ export default function AdminLoginPage() {
   )
   const [pending, startTransition] = useTransition()
   const [showPassword, setShowPassword] = useState(false)
+  const [mode, setMode] = useState<'login' | 'forgot'>('login')
+  const [resetDone, setResetDone] = useState(false)
+  // Remembers which login result the user backed out of, so the 2FA step
+  // only shows for a fresh password submission.
+  const [dismissed2FA, setDismissed2FA] = useState<AuthResult | null>(null)
+  const show2FA = Boolean(state.twoFactorRequired) && dismissed2FA !== state
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-[#080909] relative overflow-hidden">
@@ -31,6 +39,27 @@ export default function AdminLoginPage() {
               RAWFLEX — Management Portal
             </p>
           </div>
+
+          {show2FA ? (
+            <TwoFactorPanel
+              maskedEmail={state.maskedEmail}
+              onBack={() => setDismissed2FA(state)}
+            />
+          ) : mode === 'forgot' ? (
+            <ForgotPasswordPanel
+              onBack={() => setMode('login')}
+              onDone={() => {
+                setResetDone(true)
+                setMode('login')
+              }}
+            />
+          ) : (
+          <>
+          {resetDone && (
+            <div className="mb-6 p-3 rounded-lg bg-green-950/40 border border-green-900 text-green-400 text-sm">
+              Password reset successfully. Please log in with your new password.
+            </div>
+          )}
 
           {/* Error message */}
           {state.error && (
@@ -66,12 +95,24 @@ export default function AdminLoginPage() {
             </div>
 
             <div>
-              <label
-                htmlFor="admin-password"
-                className="block text-sm font-medium text-ink/80 mb-1.5"
-              >
-                Password
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label
+                  htmlFor="admin-password"
+                  className="block text-sm font-medium text-ink/80"
+                >
+                  Password
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetDone(false)
+                    setMode('forgot')
+                  }}
+                  className="text-xs font-medium text-gold hover:text-gold-light transition-colors"
+                >
+                  Forgot password?
+                </button>
+              </div>
               <div className="relative">
                 <input
                   id="admin-password"
@@ -111,6 +152,8 @@ export default function AdminLoginPage() {
               )}
             </button>
           </form>
+          </>
+          )}
         </div>
       </div>
     </div>

@@ -5,13 +5,16 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { redirect } from 'next/navigation'
 import { revalidatePath } from 'next/cache'
 import { cookies } from 'next/headers'
-import { createSignedRawflexSession, rawflexSessionCookieNames, type RawflexSession } from '@/lib/auth/session'
+import { createSignedRawflexSession, rawflexSessionCookieNames, signRawflexSessionPayload, type RawflexSession } from '@/lib/auth/session'
+import crypto from 'crypto'
 import { sendTransactionalEmail } from '@/lib/email'
 import { isFirebaseAuthEmulatorEnabled } from '@/lib/firebase/emulator'
 
 export type AuthResult = {
   error?: string
   success?: boolean
+  twoFactorRequired?: boolean
+  maskedEmail?: string
 }
 
 type SupabaseAuthUserWithPhone = {
@@ -504,7 +507,9 @@ export async function verifyEmailOtp(
     id: finalProfile.id,
     email: finalProfile.email,
     full_name: finalProfile.full_name,
-    role: finalProfile.role
+    // Customer OTP login never grants an admin session: admins must go
+    // through /admin/login (password + optional 2FA).
+    role: finalProfile.role === 'admin' ? 'customer' : finalProfile.role
   })
 
   revalidatePath('/', 'layout')
@@ -621,7 +626,9 @@ export async function verifyPhoneOtp(
     id: finalProfile.id,
     email: finalProfile.email,
     full_name: finalProfile.full_name,
-    role: finalProfile.role,
+    // Customer OTP login never grants an admin session: admins must go
+    // through /admin/login (password + optional 2FA).
+    role: finalProfile.role === 'admin' ? 'customer' : finalProfile.role,
   })
 
   if (redirectTo === 'NO_REDIRECT') {
@@ -759,11 +766,230 @@ export async function adminLogin(
     return { error: 'You do not have admin access' }
   }
 
+  if (data.user.app_metadata?.admin_2fa_enabled === true) {
+    // Password is correct, but the session is only granted after the
+    // emailed code is verified. Drop the Supabase session cookies now so
+    // the password step alone cannot be used to reach the dashboard.
+    await supabase.auth.signOut({ scope: 'local' })
+    await clearRawflexSessionCookie()
+
+    const sendResult = await sendAdmin2FACode(data.user.id, data.user.email || '')
+    if (sendResult.error) {
+      return { error: sendResult.error }
+    }
+
+    await setAdmin2FAPendingCookie(data.user.id)
+    return { twoFactorRequired: true, maskedEmail: maskEmail(data.user.email || '') }
+  }
+
   await setRawflexSessionCookie({
     id: data.user.id,
     email: data.user.email,
     full_name: profile.full_name || 'Admin',
     role: 'admin'
+  })
+
+  revalidatePath('/admin', 'layout')
+  redirect('/admin')
+}
+
+// ---------------------------------------------------------------------------
+// Admin two-factor authentication (email code)
+// ---------------------------------------------------------------------------
+
+const ADMIN_2FA_COOKIE = 'rawflex-admin-2fa'
+const ADMIN_2FA_TTL_MS = 10 * 60 * 1000
+
+function admin2FAKey(userId: string) {
+  return `admin-2fa:${userId}`
+}
+
+function maskEmail(email: string) {
+  const [name, domain] = email.split('@')
+  if (!name || !domain) return email
+  const visible = name.slice(0, Math.min(2, name.length))
+  return `${visible}${'*'.repeat(Math.max(1, name.length - visible.length))}@${domain}`
+}
+
+async function setAdmin2FAPendingCookie(userId: string) {
+  const payload = JSON.stringify({ uid: userId, exp: Date.now() + ADMIN_2FA_TTL_MS })
+  const value = `${Buffer.from(payload).toString('base64url')}.${signRawflexSessionPayload(payload)}`
+  const cookieStore = await cookies()
+  cookieStore.set(ADMIN_2FA_COOKIE, value, {
+    path: '/',
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    maxAge: ADMIN_2FA_TTL_MS / 1000,
+  })
+}
+
+async function readAdmin2FAPendingCookie(): Promise<string | null> {
+  const cookieStore = await cookies()
+  const raw = cookieStore.get(ADMIN_2FA_COOKIE)?.value
+  if (!raw) return null
+
+  try {
+    const [encoded, signature] = raw.split('.')
+    if (!encoded || !signature) return null
+    const payload = Buffer.from(encoded, 'base64url').toString('utf8')
+    const expected = Buffer.from(signRawflexSessionPayload(payload))
+    const actual = Buffer.from(signature)
+    if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+      return null
+    }
+    const parsed = JSON.parse(payload) as { uid?: string; exp?: number }
+    if (!parsed.uid || !parsed.exp || parsed.exp < Date.now()) return null
+    return parsed.uid
+  } catch {
+    return null
+  }
+}
+
+async function clearAdmin2FAPendingCookie() {
+  const cookieStore = await cookies()
+  cookieStore.set(ADMIN_2FA_COOKIE, '', { path: '/', maxAge: 0 })
+}
+
+async function sendAdmin2FACode(userId: string, email: string): Promise<AuthResult> {
+  if (!email) {
+    return { error: 'Admin account has no email for two-factor authentication.' }
+  }
+
+  const adminSupabase = createAdminClient()
+  const key = admin2FAKey(userId)
+  const otp = crypto.randomInt(100000, 1000000).toString()
+
+  await adminSupabase.from('email_otps').delete().eq('email', key)
+  await adminSupabase.from('email_otps').delete().lt('expires_at', new Date().toISOString())
+
+  const { error: dbError } = await adminSupabase.from('email_otps').insert({
+    email: key,
+    otp,
+    expires_at: new Date(Date.now() + ADMIN_2FA_TTL_MS).toISOString(),
+  })
+  if (dbError) {
+    console.error('Admin 2FA OTP save error:', dbError)
+    return { error: 'Failed to generate login code. Please try again.' }
+  }
+
+  try {
+    await sendTransactionalEmail({
+      to: { email },
+      subject: 'Admin Login Code - RAWFLEX',
+      htmlContent: `
+        <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 32px; border: 1px solid #262926; border-radius: 12px; background-color: #0a0909; text-align: center;">
+          <h1 style="color: #EAE6E2; font-size: 26px; font-weight: 800; letter-spacing: 2px; margin: 0 0 24px;">RAWFLEX</h1>
+          <hr style="border: 0; border-top: 1px solid #262926; margin: 24px 0;" />
+          <h2 style="color: #EAE6E2; font-size: 20px; font-weight: bold; margin-bottom: 8px;">Admin Login Verification</h2>
+          <p style="color: #EAE6E2; opacity: 0.7; font-size: 14px; line-height: 1.6; margin-top: 0;">
+            Someone entered the correct password for your admin account. Enter this code to finish signing in.
+          </p>
+          <div style="margin: 32px 0;">
+            <div style="display: inline-block; font-size: 34px; font-weight: bold; letter-spacing: 8px; color: #D4A82C; padding: 16px 32px; border: 1.5px solid #D4A82C; border-radius: 10px; background-color: #141614;">
+              ${otp}
+            </div>
+          </div>
+          <p style="color: #EAE6E2; opacity: 0.55; font-size: 12px; line-height: 1.5; margin: 24px 0;">
+            This code is valid for <strong style="color: #EAE6E2;">10 minutes</strong>.<br />
+            If this wasn't you, change your admin password immediately.
+          </p>
+          <hr style="border: 0; border-top: 1px solid #262926; margin: 24px 0;" />
+          <p style="color: #D4A82C; opacity: 0.8; font-size: 11px; margin: 0;">
+            &copy; ${new Date().getFullYear()} RAWFLEX. All rights reserved.
+          </p>
+        </div>
+      `,
+    })
+  } catch (e: any) {
+    console.error('Admin 2FA email error:', e)
+    await adminSupabase.from('email_otps').delete().eq('email', key)
+    return { error: 'Failed to send login code email. Please try again.' }
+  }
+
+  return { success: true }
+}
+
+export async function resendAdmin2FACode(): Promise<AuthResult> {
+  const userId = await readAdmin2FAPendingCookie()
+  if (!userId) {
+    return { error: 'Your login attempt has expired. Please log in again.' }
+  }
+
+  const adminSupabase = createAdminClient()
+  const { data: recent } = await adminSupabase
+    .from('email_otps')
+    .select('created_at')
+    .eq('email', admin2FAKey(userId))
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  if (recent && Date.now() - new Date(recent.created_at).getTime() < 60 * 1000) {
+    return { error: 'Please wait a minute before requesting another code.' }
+  }
+
+  const { data: userRes } = await adminSupabase.auth.admin.getUserById(userId)
+  return sendAdmin2FACode(userId, userRes?.user?.email || '')
+}
+
+export async function verifyAdmin2FACode(otp: string): Promise<AuthResult> {
+  const userId = await readAdmin2FAPendingCookie()
+  if (!userId) {
+    return { error: 'Your login attempt has expired. Please log in again.' }
+  }
+
+  const code = (otp || '').trim()
+  if (!/^\d{6}$/.test(code)) {
+    return { error: 'Please enter the 6-digit code.' }
+  }
+
+  const adminSupabase = createAdminClient()
+  const key = admin2FAKey(userId)
+
+  const { data: record } = await adminSupabase
+    .from('email_otps')
+    .select('otp, expires_at')
+    .eq('email', key)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (!record || new Date(record.expires_at) < new Date()) {
+    await adminSupabase.from('email_otps').delete().eq('email', key)
+    return { error: 'Code has expired. Please request a new one.' }
+  }
+
+  const expected = Buffer.from(record.otp)
+  const actual = Buffer.from(code)
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    // One guess per code: a wrong code burns it, which stops brute forcing.
+    await adminSupabase.from('email_otps').delete().eq('email', key)
+    return { error: 'Invalid code. Please request a new one.' }
+  }
+
+  await adminSupabase.from('email_otps').delete().eq('email', key)
+
+  // Re-check the account is still an active admin before granting a session
+  const [{ data: userRes }, { data: profile }] = await Promise.all([
+    adminSupabase.auth.admin.getUserById(userId),
+    adminSupabase
+      .from('profiles')
+      .select('full_name, role, is_active')
+      .eq('id', userId)
+      .maybeSingle(),
+  ])
+
+  if (!userRes?.user || !profile || profile.role !== 'admin' || profile.is_active === false) {
+    await clearAdmin2FAPendingCookie()
+    return { error: 'You do not have admin access' }
+  }
+
+  await clearAdmin2FAPendingCookie()
+  await setRawflexSessionCookie({
+    id: userId,
+    email: userRes.user.email,
+    full_name: profile.full_name || 'Admin',
+    role: 'admin',
   })
 
   revalidatePath('/admin', 'layout')

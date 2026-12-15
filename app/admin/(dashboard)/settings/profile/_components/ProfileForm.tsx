@@ -60,13 +60,15 @@ export default function ProfileForm({ initialProfile }: { initialProfile: any })
         <div className="relative">
           <input
             type="email"
-            name="email"
-            defaultValue={initialProfile.email || ''}
-            required
-            className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-cream-line bg-panel text-ink focus:outline-none focus:ring-2 focus:ring-teal-700/40 focus:border-teal-700 transition-all"
+            value={initialProfile.email || ''}
+            readOnly
+            className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-cream-line bg-cream-deep text-ink/60 cursor-not-allowed focus:outline-none"
           />
           <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4.5 h-4.5 text-ink/40" />
         </div>
+        <p className="mt-1.5 text-xs text-ink/50">
+          To change your login email, use the Change Email section below.
+        </p>
       </div>
 
       <div>

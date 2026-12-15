@@ -1,5 +1,7 @@
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
+import { cookies } from 'next/headers'
+import { parseSignedRawflexSession, rawflexSessionCookieNames } from '@/lib/auth/session'
 
 export type AdminAuthResult =
   | { ok: true; userId: string; adminClient: ReturnType<typeof createAdminClient> }
@@ -12,6 +14,19 @@ export async function requireAdmin(): Promise<AdminAuthResult> {
 
     if (userError || !user) {
       console.log('requireAdmin: No authenticated user')
+      return { ok: false, error: 'Unauthorized' }
+    }
+
+    // Admin access needs the server-signed session cookie, which only the
+    // admin login flow (including its 2FA step) issues. A bare Supabase
+    // session obtained directly with the password is not enough.
+    const cookieStore = await cookies()
+    const signedSession = parseSignedRawflexSession(
+      cookieStore.get(rawflexSessionCookieNames.session)?.value,
+      cookieStore.get(rawflexSessionCookieNames.signature)?.value
+    )
+    if (!signedSession || signedSession.id !== user.id || signedSession.role !== 'admin') {
+      console.log('requireAdmin: Missing signed admin session')
       return { ok: false, error: 'Unauthorized' }
     }
 
