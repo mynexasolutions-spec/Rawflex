@@ -1,28 +1,30 @@
 import type { Metadata } from "next";
-import { Plus_Jakarta_Sans, Bricolage_Grotesque, Permanent_Marker } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import { CartProvider } from "@/context/CartContext";
 import { ToastProvider } from "@/context/ToastContext";
 import Script from "next/script";
 
-const jakarta = Plus_Jakarta_Sans({
-  subsets: ["latin"],
+// Fonts are self-hosted so builds don't depend on Google Fonts.
+// The files contain Latin characters plus the rupee sign only (Permanent Marker has no rupee sign).
+const jakarta = localFont({
+  src: "./fonts/PlusJakartaSans.woff2",
   variable: "--jakarta",
-  weight: ["400", "500", "600", "700", "800"],
+  weight: "400 800",
   display: "swap",
 });
 
-const bricolage = Bricolage_Grotesque({
-  subsets: ["latin"],
+const bricolage = localFont({
+  src: "./fonts/BricolageGrotesque.woff2",
   variable: "--bricolage",
-  weight: ["500", "600", "700", "800"],
+  weight: "500 800",
   display: "swap",
 });
 
-const marker = Permanent_Marker({
-  subsets: ["latin"],
+const marker = localFont({
+  src: "./fonts/PermanentMarker.woff2",
   variable: "--font-marker",
-  weight: ["400"],
+  weight: "400",
   display: "swap",
 });
 
